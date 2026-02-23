@@ -921,3 +921,224 @@ async def test_server_startup_handles_api_errors_gracefully(default_user, defaul
         )
         # Models might exist from previous runs, but the sync attempt should have been logged as failed
         # The key is that the server didn't crash
+
+
+# ======================================================================================================================
+# Handle Format Change Tests (Issue #3198)
+# ======================================================================================================================
+
+
+@pytest.mark.asyncio
+async def test_sync_updates_handles_when_base_url_changes(provider_manager, default_user):
+    """Regression test for issue #3198: UniqueViolationError on startup when
+    OPENAI_BASE_URL changes between proxy and official after DB was populated.
+
+    Scenario: DB was populated with proxy handles (openai-proxy/gpt-4o), then
+    OPENAI_BASE_URL is set to the official API. Sync should update existing
+    handles instead of failing with a unique constraint violation.
+    """
+    from letta.schemas.embedding_config import EmbeddingConfig
+    from letta.schemas.llm_config import LLMConfig
+
+    # Create a test provider (simulates the OpenAI provider row in the DB)
+    provider_create = ProviderCreate(
+        name="test-openai-url-change",
+        provider_type=ProviderType.openai,
+        api_key="sk-test-key",
+        base_url="https://api.openai.com/v1",
+    )
+    provider = await provider_manager.create_provider_async(provider_create, actor=default_user)
+
+    # --- Phase 1: Initial sync with "proxy" handles ---
+    proxy_llm_models = [
+        LLMConfig(
+            model="gpt-4o",
+            model_endpoint_type="openai",
+            model_endpoint="https://my-proxy.example.com/v1",
+            context_window=128000,
+            handle="openai-proxy/gpt-4o",
+            provider_name=provider.name,
+            provider_category=ProviderCategory.byok,
+        ),
+        LLMConfig(
+            model="o4-mini",
+            model_endpoint_type="openai",
+            model_endpoint="https://my-proxy.example.com/v1",
+            context_window=128000,
+            handle="openai-proxy/o4-mini",
+            provider_name=provider.name,
+            provider_category=ProviderCategory.byok,
+        ),
+    ]
+    proxy_embedding_models = [
+        EmbeddingConfig(
+            embedding_model="text-embedding-3-small",
+            embedding_endpoint_type="openai",
+            embedding_endpoint="https://my-proxy.example.com/v1",
+            embedding_dim=1536,
+            embedding_chunk_size=300,
+            handle="openai-proxy/text-embedding-3-small",
+        ),
+    ]
+
+    await provider_manager.sync_provider_models_async(
+        provider=provider,
+        llm_models=proxy_llm_models,
+        embedding_models=proxy_embedding_models,
+        organization_id=default_user.organization_id,
+    )
+
+    # Verify proxy handles are in the DB
+    models = await provider_manager.list_models_async(actor=default_user, provider_id=provider.id)
+    llm_handles = {m.handle for m in models if m.model_type == "llm"}
+    emb_handles = {m.handle for m in models if m.model_type == "embedding"}
+    assert "openai-proxy/gpt-4o" in llm_handles
+    assert "openai-proxy/o4-mini" in llm_handles
+    assert "openai-proxy/text-embedding-3-small" in emb_handles
+
+    # --- Phase 2: Re-sync with "official" handles (simulates OPENAI_BASE_URL change) ---
+    official_llm_models = [
+        LLMConfig(
+            model="gpt-4o",
+            model_endpoint_type="openai",
+            model_endpoint="https://api.openai.com/v1",
+            context_window=128000,
+            handle="openai/gpt-4o",
+            provider_name=provider.name,
+            provider_category=ProviderCategory.byok,
+        ),
+        LLMConfig(
+            model="o4-mini",
+            model_endpoint_type="openai",
+            model_endpoint="https://api.openai.com/v1",
+            context_window=128000,
+            handle="openai/o4-mini",
+            provider_name=provider.name,
+            provider_category=ProviderCategory.byok,
+        ),
+    ]
+    official_embedding_models = [
+        EmbeddingConfig(
+            embedding_model="text-embedding-3-small",
+            embedding_endpoint_type="openai",
+            embedding_endpoint="https://api.openai.com/v1",
+            embedding_dim=1536,
+            embedding_chunk_size=300,
+            handle="openai/text-embedding-3-small",
+        ),
+    ]
+
+    # This should NOT raise UniqueViolationError — it should update handles
+    await provider_manager.sync_provider_models_async(
+        provider=provider,
+        llm_models=official_llm_models,
+        embedding_models=official_embedding_models,
+        organization_id=default_user.organization_id,
+    )
+
+    # Verify handles were updated to "official" format
+    models_after = await provider_manager.list_models_async(actor=default_user, provider_id=provider.id)
+    llm_handles_after = {m.handle for m in models_after if m.model_type == "llm"}
+    emb_handles_after = {m.handle for m in models_after if m.model_type == "embedding"}
+
+    assert "openai/gpt-4o" in llm_handles_after, f"Expected openai/gpt-4o, got {llm_handles_after}"
+    assert "openai/o4-mini" in llm_handles_after, f"Expected openai/o4-mini, got {llm_handles_after}"
+    assert "openai/text-embedding-3-small" in emb_handles_after, f"Expected openai/text-embedding-3-small, got {emb_handles_after}"
+
+    # Old proxy handles should no longer exist
+    assert "openai-proxy/gpt-4o" not in llm_handles_after
+    assert "openai-proxy/o4-mini" not in llm_handles_after
+    assert "openai-proxy/text-embedding-3-small" not in emb_handles_after
+
+    # Total model count should remain the same (no duplicates)
+    llm_count = len([m for m in models_after if m.model_type == "llm"])
+    emb_count = len([m for m in models_after if m.model_type == "embedding"])
+    assert llm_count == 2, f"Expected 2 LLM models, got {llm_count}"
+    assert emb_count == 1, f"Expected 1 embedding model, got {emb_count}"
+
+
+@pytest.mark.asyncio
+async def test_sync_updates_handles_reverse_direction(provider_manager, default_user):
+    """Regression test for issue #3198 (reverse direction): handles change from
+    official (openai/...) to proxy (openai-proxy/...) format.
+    """
+    from letta.schemas.embedding_config import EmbeddingConfig
+    from letta.schemas.llm_config import LLMConfig
+
+    provider_create = ProviderCreate(
+        name="test-openai-reverse",
+        provider_type=ProviderType.openai,
+        api_key="sk-test-key",
+        base_url="https://api.openai.com/v1",
+    )
+    provider = await provider_manager.create_provider_async(provider_create, actor=default_user)
+
+    # Phase 1: Sync with official handles
+    official_models = [
+        LLMConfig(
+            model="gpt-4o",
+            model_endpoint_type="openai",
+            model_endpoint="https://api.openai.com/v1",
+            context_window=128000,
+            handle="openai/gpt-4o",
+            provider_name=provider.name,
+            provider_category=ProviderCategory.byok,
+        ),
+    ]
+    official_embeddings = [
+        EmbeddingConfig(
+            embedding_model="text-embedding-3-small",
+            embedding_endpoint_type="openai",
+            embedding_endpoint="https://api.openai.com/v1",
+            embedding_dim=1536,
+            embedding_chunk_size=300,
+            handle="openai/text-embedding-3-small",
+        ),
+    ]
+
+    await provider_manager.sync_provider_models_async(
+        provider=provider,
+        llm_models=official_models,
+        embedding_models=official_embeddings,
+        organization_id=default_user.organization_id,
+    )
+
+    # Phase 2: Re-sync with proxy handles
+    proxy_models = [
+        LLMConfig(
+            model="gpt-4o",
+            model_endpoint_type="openai",
+            model_endpoint="https://my-proxy.example.com/v1",
+            context_window=128000,
+            handle="openai-proxy/gpt-4o",
+            provider_name=provider.name,
+            provider_category=ProviderCategory.byok,
+        ),
+    ]
+    proxy_embeddings = [
+        EmbeddingConfig(
+            embedding_model="text-embedding-3-small",
+            embedding_endpoint_type="openai",
+            embedding_endpoint="https://my-proxy.example.com/v1",
+            embedding_dim=1536,
+            embedding_chunk_size=300,
+            handle="openai-proxy/text-embedding-3-small",
+        ),
+    ]
+
+    # Should NOT raise UniqueViolationError
+    await provider_manager.sync_provider_models_async(
+        provider=provider,
+        llm_models=proxy_models,
+        embedding_models=proxy_embeddings,
+        organization_id=default_user.organization_id,
+    )
+
+    models_after = await provider_manager.list_models_async(actor=default_user, provider_id=provider.id)
+    llm_handles = {m.handle for m in models_after if m.model_type == "llm"}
+    emb_handles = {m.handle for m in models_after if m.model_type == "embedding"}
+
+    assert "openai-proxy/gpt-4o" in llm_handles
+    assert "openai-proxy/text-embedding-3-small" in emb_handles
+    assert "openai/gpt-4o" not in llm_handles
+    assert "openai/text-embedding-3-small" not in emb_handles

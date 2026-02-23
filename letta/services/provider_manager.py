@@ -656,10 +656,21 @@ class ProviderManager:
             incoming_embedding_handles = {emb.handle for emb in embedding_models}
             all_incoming_handles = incoming_llm_handles | incoming_embedding_handles
 
+            # Also build sets of names so we can detect handle-format changes
+            # (e.g., openai-proxy/gpt-4o -> openai/gpt-4o when OPENAI_BASE_URL changes)
+            incoming_llm_names = {llm.model for llm in llm_models}
+            incoming_embedding_names = {emb.embedding_model for emb in embedding_models}
+
             # Determine which models to remove (existing models not in the incoming list)
             models_to_remove = []
             for existing_model in existing_models:
                 if existing_model.handle not in all_incoming_handles:
+                    # Don't remove if the model name still matches an incoming model
+                    # of the same type — the handle format may have changed
+                    if existing_model.model_type == "llm" and existing_model.name in incoming_llm_names:
+                        continue
+                    if existing_model.model_type == "embedding" and existing_model.name in incoming_embedding_names:
+                        continue
                     models_to_remove.append(existing_model)
 
             # Remove models that are no longer in the sync list
@@ -688,41 +699,68 @@ class ProviderManager:
                 )
 
                 if not existing:
-                    logger.info(f"    Creating new LLM model {llm_config.handle}")
-                    # Create new model entry
-                    pydantic_model = PydanticProviderModel(
-                        handle=llm_config.handle,
-                        display_name=llm_config.model,
-                        name=llm_config.model,
-                        provider_id=provider.id,
-                        organization_id=organization_id,
-                        model_type="llm",
-                        enabled=True,
-                        model_endpoint_type=llm_config.model_endpoint_type,
-                        max_context_window=llm_config.context_window,
-                        supports_token_streaming=llm_config.model_endpoint_type in ["openai", "anthropic", "deepseek", "openrouter"],
-                        supports_tool_calling=True,  # Assume true for LLMs for now
+                    # Fallback: check by (name, provider_id, model_type) in case the handle
+                    # format changed (e.g., OPENAI_BASE_URL switched between proxy and official)
+                    existing_by_name = await ProviderModelORM.list_async(
+                        db_session=session,
+                        limit=1,
+                        check_is_deleted=True,
+                        **{
+                            "name": llm_config.model,
+                            "provider_id": provider.id,
+                            "model_type": "llm",
+                        },
                     )
 
-                    logger.info(
-                        f"    Model data: handle={pydantic_model.handle}, name={pydantic_model.name}, "
-                        f"model_type={pydantic_model.model_type}, provider_id={pydantic_model.provider_id}, "
-                        f"org_id={pydantic_model.organization_id}"
-                    )
+                    if existing_by_name:
+                        # Model exists with a different handle — update it
+                        stale = existing_by_name[0]
+                        logger.info(
+                            f"    Updating handle for LLM model {llm_config.model}: "
+                            f"{stale.handle} -> {llm_config.handle}"
+                        )
+                        stale.handle = llm_config.handle
+                        if stale.max_context_window != llm_config.context_window:
+                            stale.max_context_window = llm_config.context_window
+                        if stale.model_endpoint_type != llm_config.model_endpoint_type:
+                            stale.model_endpoint_type = llm_config.model_endpoint_type
+                        await stale.update_async(session)
+                    else:
+                        logger.info(f"    Creating new LLM model {llm_config.handle}")
+                        # Create new model entry
+                        pydantic_model = PydanticProviderModel(
+                            handle=llm_config.handle,
+                            display_name=llm_config.model,
+                            name=llm_config.model,
+                            provider_id=provider.id,
+                            organization_id=organization_id,
+                            model_type="llm",
+                            enabled=True,
+                            model_endpoint_type=llm_config.model_endpoint_type,
+                            max_context_window=llm_config.context_window,
+                            supports_token_streaming=llm_config.model_endpoint_type in ["openai", "anthropic", "deepseek", "openrouter"],
+                            supports_tool_calling=True,  # Assume true for LLMs for now
+                        )
 
-                    # Convert to ORM
-                    model = ProviderModelORM(**pydantic_model.model_dump(to_orm=True))
-                    try:
-                        await model.create_async(session)
-                        logger.info(f"    ✓ Successfully created LLM model {llm_config.handle} with ID {model.id}")
-                    except Exception as e:
-                        logger.info(f"    ✗ Failed to create LLM model {llm_config.handle}: {e}")
-                        # Log the full error details
-                        import traceback
+                        logger.info(
+                            f"    Model data: handle={pydantic_model.handle}, name={pydantic_model.name}, "
+                            f"model_type={pydantic_model.model_type}, provider_id={pydantic_model.provider_id}, "
+                            f"org_id={pydantic_model.organization_id}"
+                        )
 
-                        logger.info(f"    Full traceback: {traceback.format_exc()}")
-                        # Roll back the session to clear the failed transaction
-                        await session.rollback()
+                        # Convert to ORM
+                        model = ProviderModelORM(**pydantic_model.model_dump(to_orm=True))
+                        try:
+                            await model.create_async(session)
+                            logger.info(f"    ✓ Successfully created LLM model {llm_config.handle} with ID {model.id}")
+                        except Exception as e:
+                            logger.info(f"    ✗ Failed to create LLM model {llm_config.handle}: {e}")
+                            # Log the full error details
+                            import traceback
+
+                            logger.info(f"    Full traceback: {traceback.format_exc()}")
+                            # Roll back the session to clear the failed transaction
+                            await session.rollback()
                 else:
                     # Check if max_context_window or model_endpoint_type needs to be updated
                     existing_model = existing[0]
@@ -767,39 +805,64 @@ class ProviderManager:
                 )
 
                 if not existing:
-                    logger.info(f"    Creating new embedding model {embedding_config.handle}")
-                    # Create new model entry
-                    pydantic_model = PydanticProviderModel(
-                        handle=embedding_config.handle,
-                        display_name=embedding_config.embedding_model,
-                        name=embedding_config.embedding_model,
-                        provider_id=provider.id,
-                        organization_id=organization_id,
-                        model_type="embedding",
-                        enabled=True,
-                        model_endpoint_type=embedding_config.embedding_endpoint_type,
-                        embedding_dim=embedding_config.embedding_dim if hasattr(embedding_config, "embedding_dim") else None,
+                    # Fallback: check by (name, provider_id, model_type) in case the handle
+                    # format changed (e.g., OPENAI_BASE_URL switched between proxy and official)
+                    existing_by_name = await ProviderModelORM.list_async(
+                        db_session=session,
+                        limit=1,
+                        check_is_deleted=True,
+                        **{
+                            "name": embedding_config.embedding_model,
+                            "provider_id": provider.id,
+                            "model_type": "embedding",
+                        },
                     )
 
-                    logger.info(
-                        f"    Model data: handle={pydantic_model.handle}, name={pydantic_model.name}, "
-                        f"model_type={pydantic_model.model_type}, provider_id={pydantic_model.provider_id}, "
-                        f"org_id={pydantic_model.organization_id}"
-                    )
+                    if existing_by_name:
+                        # Model exists with a different handle — update it
+                        stale = existing_by_name[0]
+                        logger.info(
+                            f"    Updating handle for embedding model {embedding_config.embedding_model}: "
+                            f"{stale.handle} -> {embedding_config.handle}"
+                        )
+                        stale.handle = embedding_config.handle
+                        if stale.model_endpoint_type != embedding_config.embedding_endpoint_type:
+                            stale.model_endpoint_type = embedding_config.embedding_endpoint_type
+                        await stale.update_async(session)
+                    else:
+                        logger.info(f"    Creating new embedding model {embedding_config.handle}")
+                        # Create new model entry
+                        pydantic_model = PydanticProviderModel(
+                            handle=embedding_config.handle,
+                            display_name=embedding_config.embedding_model,
+                            name=embedding_config.embedding_model,
+                            provider_id=provider.id,
+                            organization_id=organization_id,
+                            model_type="embedding",
+                            enabled=True,
+                            model_endpoint_type=embedding_config.embedding_endpoint_type,
+                            embedding_dim=embedding_config.embedding_dim if hasattr(embedding_config, "embedding_dim") else None,
+                        )
 
-                    # Convert to ORM
-                    model = ProviderModelORM(**pydantic_model.model_dump(to_orm=True))
-                    try:
-                        await model.create_async(session)
-                        logger.info(f"    ✓ Successfully created embedding model {embedding_config.handle} with ID {model.id}")
-                    except Exception as e:
-                        logger.error(f"    ✗ Failed to create embedding model {embedding_config.handle}: {e}")
-                        # Log the full error details
-                        import traceback
+                        logger.info(
+                            f"    Model data: handle={pydantic_model.handle}, name={pydantic_model.name}, "
+                            f"model_type={pydantic_model.model_type}, provider_id={pydantic_model.provider_id}, "
+                            f"org_id={pydantic_model.organization_id}"
+                        )
 
-                        logger.error(f"    Full traceback: {traceback.format_exc()}")
-                        # Roll back the session to clear the failed transaction
-                        await session.rollback()
+                        # Convert to ORM
+                        model = ProviderModelORM(**pydantic_model.model_dump(to_orm=True))
+                        try:
+                            await model.create_async(session)
+                            logger.info(f"    ✓ Successfully created embedding model {embedding_config.handle} with ID {model.id}")
+                        except Exception as e:
+                            logger.error(f"    ✗ Failed to create embedding model {embedding_config.handle}: {e}")
+                            # Log the full error details
+                            import traceback
+
+                            logger.error(f"    Full traceback: {traceback.format_exc()}")
+                            # Roll back the session to clear the failed transaction
+                            await session.rollback()
                 else:
                     # Check if model_endpoint_type needs to be updated
                     existing_model = existing[0]
