@@ -438,6 +438,82 @@ def test_reasoning_toggle_by_provider(
     assert new_config.max_reasoning_tokens == expected_max_reasoning_tokens
 
 
+@pytest.mark.asyncio
+async def test_proxy_model_uses_api_context_window():
+    """Test that proxy models use context_length from the API response instead of the 30000 default.
+
+    Regression test for https://github.com/letta-ai/letta/issues/3197
+    When an OpenAI-compatible proxy (e.g. LiteLLM) returns models with context_length,
+    the provider should use that value rather than falling back to the 30000 default.
+    """
+    from letta.schemas.providers.openai import OpenAIProvider as NewOpenAIProvider
+
+    provider = NewOpenAIProvider(
+        name="test-proxy",
+        api_key_enc=Secret.from_plaintext("fake-key"),
+        base_url="http://localhost:4000/v1",
+    )
+
+    # Simulate a proxy model dict WITH context_length (e.g. from LiteLLM /v1/models)
+    model_with_context = {"id": "proxied/gpt-5.2", "context_length": 256000}
+    result = await provider._do_model_checks_for_name_and_context_size_async(model_with_context)
+    assert result is not None
+    model_name, context_window = result
+    assert model_name == "proxied/gpt-5.2"
+    assert context_window == 256000, f"Expected 256000 from API response, got {context_window}"
+
+    # Simulate another proxy model with very high context
+    model_gemini = {"id": "proxied/gemini-3-flash", "context_length": 1000000}
+    result = await provider._do_model_checks_for_name_and_context_size_async(model_gemini)
+    assert result is not None
+    _, context_window = result
+    assert context_window == 1000000, f"Expected 1000000 from API response, got {context_window}"
+
+    # Simulate a model WITHOUT context_length — should still fall back gracefully
+    model_no_context = {"id": "proxied/unknown-model"}
+    result = await provider._do_model_checks_for_name_and_context_size_async(model_no_context)
+    assert result is not None
+    _, context_window = result
+    # Should get the default fallback (30000) rather than None
+    assert context_window > 0
+
+
+def test_proxy_model_uses_api_context_window_sync():
+    """Sync version of the proxy context window test.
+
+    Regression test for https://github.com/letta-ai/letta/issues/3197
+    """
+    from letta.schemas.providers.openai import OpenAIProvider as NewOpenAIProvider
+
+    provider = NewOpenAIProvider(
+        name="test-proxy",
+        api_key_enc=Secret.from_plaintext("fake-key"),
+        base_url="http://localhost:4000/v1",
+    )
+
+    # Model dict WITH context_length from proxy
+    model_with_context = {"id": "proxied/gpt-5.2", "context_length": 256000}
+    result = provider._do_model_checks_for_name_and_context_size(model_with_context)
+    assert result is not None
+    model_name, context_window = result
+    assert model_name == "proxied/gpt-5.2"
+    assert context_window == 256000
+
+    # Model dict WITHOUT context_length — should fall back to default
+    model_no_context = {"id": "proxied/unknown-model"}
+    result = provider._do_model_checks_for_name_and_context_size(model_no_context)
+    assert result is not None
+    _, context_window = result
+    assert context_window > 0
+
+    # Model dict with context_length=0 should fall back
+    model_zero_context = {"id": "proxied/zero-model", "context_length": 0}
+    result = provider._do_model_checks_for_name_and_context_size(model_zero_context)
+    assert result is not None
+    _, context_window = result
+    assert context_window > 0
+
+
 def test_codex_default_reasoning_effort():
     """Test that gpt-5-codex defaults to 'medium' reasoning effort, not 'minimal'."""
     # Test with apply_reasoning_setting_to_config for v2 agent
